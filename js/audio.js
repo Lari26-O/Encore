@@ -1,0 +1,327 @@
+// Audio engine: pitch detection (YIN), microphone input, a small guide synth,
+// and offline melody extraction from uploaded/recorded audio.
+import { freqToMidi, midiToFreq } from './music.js';
+
+let ctx = null;
+let bus = null;
+
+export function getCtx() {
+  if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === 'suspended') ctx.resume();
+  return ctx;
+}
+
+let guideVolume = 0.8;
+export function setGuideVolume(v) { guideVolume = v; if (bus) bus.gain.value = v; }
+
+function getBus() {
+  const c = getCtx();
+  if (!bus) {
+    bus = c.createGain();
+    bus.gain.value = guideVolume;
+    bus.connect(c.destination);
+  }
+  return bus;
+}
+
+// Stop everything that is scheduled or playing.
+export function stopAll() {
+  if (bus) {
+    const old = bus;
+    bus = null;
+    try { old.gain.setTargetAtTime(0, ctx.currentTime, 0.02); } catch (e) { /* ignore */ }
+    setTimeout(() => old.disconnect(), 120);
+  }
+}
+
+// ---------- YIN pitch detection ----------
+export function yin(buf, sr, { minF = 70, maxF = 1100, threshold = 0.15, minRms = 0.008 } = {}) {
+  const n = buf.length;
+  let rms = 0;
+  for (let i = 0; i < n; i++) rms += buf[i] * buf[i];
+  rms = Math.sqrt(rms / n);
+  if (rms < minRms) return { freq: null, rms, clarity: 0 };
+  const W = Math.floor(n / 2);
+  const tauMin = Math.max(2, Math.floor(sr / maxF));
+  const tauMax = Math.min(W - 2, Math.floor(sr / minF));
+  const d = new Float32Array(tauMax + 2);
+  for (let tau = 1; tau <= tauMax + 1; tau++) {
+    let sum = 0;
+    for (let i = 0; i < W; i++) {
+      const diff = buf[i] - buf[i + tau];
+      sum += diff * diff;
+    }
+    d[tau] = sum;
+  }
+  d[0] = 1;
+  let running = 0;
+  for (let tau = 1; tau <= tauMax + 1; tau++) {
+    running += d[tau];
+    d[tau] = running ? (d[tau] * tau) / running : 1;
+  }
+  let tau = -1;
+  for (let t = tauMin; t <= tauMax; t++) {
+    if (d[t] < threshold) {
+      while (t + 1 <= tauMax && d[t + 1] < d[t]) t++;
+      tau = t;
+      break;
+    }
+  }
+  if (tau < 0) return { freq: null, rms, clarity: 0 };
+  const x0 = d[tau - 1], x1 = d[tau], x2 = d[tau + 1];
+  const denom = x0 + x2 - 2 * x1;
+  const better = denom ? tau + (x0 - x2) / (2 * denom) : tau;
+  return { freq: sr / better, rms, clarity: 1 - x1 };
+}
+
+// ---------- Microphone ----------
+export class Mic {
+  constructor() { this.stream = null; this.history = []; }
+  get active() { return !!this.stream; }
+
+  async start() {
+    if (this.stream) return;
+    const c = getCtx();
+    this.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+    this.src = c.createMediaStreamSource(this.stream);
+    this.an = c.createAnalyser();
+    this.an.fftSize = 2048;
+    this.src.connect(this.an);
+    this.raw = new Float32Array(this.an.fftSize);
+    this.dec = new Float32Array(this.an.fftSize / 2);
+  }
+
+  // Returns { midi (smoothed, or null), freq, rms }
+  read() {
+    if (!this.an) return { midi: null, rms: 0 };
+    this.an.getFloatTimeDomainData(this.raw);
+    for (let i = 0; i < this.dec.length; i++) this.dec[i] = (this.raw[2 * i] + this.raw[2 * i + 1]) * 0.5;
+    const r = yin(this.dec, ctx.sampleRate / 2);
+    const midi = r.freq ? freqToMidi(r.freq) : null;
+    this.history.push(midi);
+    if (this.history.length > 3) this.history.shift();
+    const voiced = this.history.filter((m) => m !== null);
+    let smooth = null;
+    if (midi !== null && voiced.length >= 2) {
+      const sorted = [...voiced].sort((a, b) => a - b);
+      smooth = sorted[Math.floor(sorted.length / 2)];
+      // follow quick real changes instead of lagging behind a jump
+      if (Math.abs(midi - smooth) > 1.5 && voiced.length < 3) smooth = midi;
+    }
+    return { midi: smooth, rawMidi: midi, freq: r.freq, rms: r.rms };
+  }
+
+  stop() {
+    if (!this.stream) return;
+    this.stream.getTracks().forEach((t) => t.stop());
+    try { this.src.disconnect(); } catch (e) { /* ignore */ }
+    this.stream = null;
+    this.an = null;
+    this.history = [];
+  }
+}
+
+export const mic = new Mic();
+
+// ---------- Guide synth ----------
+export function playNote(midi, when, dur, vol = 0.22) {
+  const c = getCtx();
+  const out = getBus();
+  const t = Math.max(when ?? c.currentTime, c.currentTime);
+  const f = midiToFreq(midi);
+  const g = c.createGain();
+  const lp = c.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.value = Math.min(4000, f * 6);
+  const o1 = c.createOscillator();
+  o1.type = 'triangle';
+  o1.frequency.value = f;
+  const o2 = c.createOscillator();
+  o2.type = 'sine';
+  o2.frequency.value = f * 2;
+  const g2 = c.createGain();
+  g2.gain.value = 0.25;
+  o1.connect(g);
+  o2.connect(g2).connect(g);
+  g.connect(lp).connect(out);
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(vol, t + 0.02);
+  g.gain.exponentialRampToValueAtTime(vol * 0.55, t + 0.25);
+  g.gain.setValueAtTime(vol * 0.55, t + Math.max(0.05, dur));
+  g.gain.linearRampToValueAtTime(0.0001, t + dur + 0.15);
+  o1.start(t); o2.start(t);
+  o1.stop(t + dur + 0.2); o2.stop(t + dur + 0.2);
+}
+
+export function playClick(when, accent = false) {
+  const c = getCtx();
+  const t = Math.max(when, c.currentTime);
+  const o = c.createOscillator();
+  const g = c.createGain();
+  o.frequency.value = accent ? 1600 : 1100;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.25, t + 0.003);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06);
+  o.connect(g).connect(getBus());
+  o.start(t); o.stop(t + 0.08);
+}
+
+export function playChord(midis, when, dur) {
+  midis.forEach((m) => playNote(m, when, dur, 0.13));
+}
+
+export function playNotes(notes, t0) {
+  for (const n of notes) playNote(n.midi, t0 + n.start, n.dur);
+}
+
+export function playBuffer(buffer, when, offset = 0, duration) {
+  const c = getCtx();
+  const src = c.createBufferSource();
+  src.buffer = buffer;
+  src.connect(getBus());
+  if (duration) src.start(when, offset, duration); else src.start(when, offset);
+  return src;
+}
+
+export async function decodeBlob(blob) {
+  const c = getCtx();
+  const ab = await blob.arrayBuffer();
+  return await new Promise((res, rej) => {
+    const p = c.decodeAudioData(ab, res, rej);
+    if (p && p.then) p.then(res, rej);
+  });
+}
+
+// ---------- Offline melody extraction ----------
+const ANALYSIS_SR = 11025;
+
+export async function extractContour(buffer, onProgress = () => {}) {
+  const len = Math.ceil(buffer.duration * ANALYSIS_SR);
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const off = new OAC(1, len, ANALYSIS_SR);
+  const s = off.createBufferSource();
+  s.buffer = buffer;
+  s.connect(off.destination);
+  s.start();
+  const rendered = await off.startRendering();
+  const data = rendered.getChannelData(0);
+  const win = 512, hop = 220;
+  const frames = [];
+  const frame = new Float32Array(win);
+  const total = Math.max(1, Math.floor((data.length - win) / hop));
+  for (let k = 0, i = 0; i + win < data.length; i += hop, k++) {
+    frame.set(data.subarray(i, i + win));
+    const r = yin(frame, ANALYSIS_SR, { minF: 75, maxF: 1000, threshold: 0.12, minRms: 0.01 });
+    frames.push({ t: (i + win / 2) / ANALYSIS_SR, midi: r.freq ? freqToMidi(r.freq) : null, rms: r.rms });
+    if (k % 400 === 0) {
+      onProgress(k / total);
+      await new Promise((r2) => setTimeout(r2, 0));
+    }
+  }
+  // Drop quiet frames relative to the loudest part (background noise).
+  const peak = Math.max(...frames.map((f) => f.rms), 0.0001);
+  for (const f of frames) if (f.rms < peak * 0.08) f.midi = null;
+  onProgress(1);
+  return frames;
+}
+
+// Group a pitch contour into discrete notes [{midi, start, dur}].
+export function contourToNotes(frames) {
+  const voiced = frames.filter((f) => f.midi !== null);
+  if (!voiced.length) return [];
+  // Global tuning offset (circular mean of fractional semitones) so recordings
+  // that are a bit sharp or flat overall still map onto clean notes.
+  let sx = 0, sy = 0;
+  for (const f of voiced) {
+    const a = 2 * Math.PI * (f.midi - Math.round(f.midi));
+    sx += Math.cos(a); sy += Math.sin(a);
+  }
+  const offset = Math.atan2(sy, sx) / (2 * Math.PI);
+  // Median filter (5) on pitch
+  const m = frames.map((f, i) => {
+    if (f.midi === null) return null;
+    const w = [];
+    for (let j = i - 2; j <= i + 2; j++) if (frames[j] && frames[j].midi !== null) w.push(frames[j].midi);
+    w.sort((a, b) => a - b);
+    return w[Math.floor(w.length / 2)];
+  });
+  const q = m.map((x) => (x === null ? null : Math.round(x - offset)));
+  // Runs of identical quantized pitch
+  let runs = [];
+  for (let i = 0; i < q.length; i++) {
+    const last = runs[runs.length - 1];
+    if (last && last.q === q[i]) last.end = i;
+    else runs.push({ q: q[i], start: i, end: i });
+  }
+  // Absorb tiny runs (< 3 frames) into the previous voiced run
+  const merged = [];
+  for (const r of runs) {
+    const len = r.end - r.start + 1;
+    const prev = merged[merged.length - 1];
+    if (prev && len < 3 && r.q !== null && prev.q !== null) { prev.end = r.end; continue; }
+    if (prev && len < 3 && r.q === null && prev.q !== null) { prev.end = r.end; continue; }
+    if (prev && prev.q === r.q) { prev.end = r.end; continue; }
+    merged.push({ ...r });
+  }
+  const dt = frames.length > 1 ? frames[1].t - frames[0].t : 0.02;
+  const notes = [];
+  for (const r of merged) {
+    if (r.q === null) continue;
+    const start = frames[r.start].t - dt / 2;
+    const dur = (r.end - r.start + 1) * dt;
+    if (dur < 0.09) continue;
+    const prev = notes[notes.length - 1];
+    if (prev && Math.round(prev.midi - offset) === r.q && start - (prev.start + prev.dur) < 0.07) {
+      prev.dur = start + dur - prev.start;
+      continue;
+    }
+    notes.push({ midi: r.q + offset, start, dur });
+  }
+  return notes;
+}
+
+export function splitPhrases(notes, gap = 0.45, maxLen = 9) {
+  const phrases = [];
+  let cur = [];
+  for (const n of notes) {
+    const prev = cur[cur.length - 1];
+    if (prev && (n.start - (prev.start + prev.dur) > gap || n.start + n.dur - cur[0].start > maxLen)) {
+      phrases.push(cur);
+      cur = [];
+    }
+    cur.push(n);
+  }
+  if (cur.length) phrases.push(cur);
+  return phrases.map((p) => {
+    const start = p[0].start;
+    const end = p[p.length - 1].start + p[p.length - 1].dur;
+    return { start, end, notes: p.map((n) => ({ ...n, start: n.start - start })) };
+  });
+}
+
+// ---------- Recording ----------
+export function pickMime() {
+  const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+  for (const t of types) if (window.MediaRecorder && MediaRecorder.isTypeSupported(t)) return t;
+  return '';
+}
+
+export class Recorder {
+  async start() {
+    await mic.start();
+    this.chunks = [];
+    const mime = pickMime();
+    this.rec = new MediaRecorder(mic.stream, mime ? { mimeType: mime } : undefined);
+    this.rec.ondataavailable = (e) => { if (e.data.size) this.chunks.push(e.data); };
+    this.rec.start(250);
+  }
+  stop() {
+    return new Promise((res) => {
+      if (!this.rec || this.rec.state === 'inactive') return res(null);
+      this.rec.onstop = () => res(new Blob(this.chunks, { type: this.rec.mimeType || 'audio/webm' }));
+      this.rec.stop();
+    });
+  }
+}
