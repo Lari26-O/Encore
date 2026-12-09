@@ -25,14 +25,48 @@ export const VOICES = {
   bass: { label: 'Bass / Baritone', low: 41, high: 62, start: 45, clef: 'bass' },
 };
 
+// Typical full ranges for each part (used to classify a measured range).
+export const FULL_RANGES = {
+  soprano: { low: 60, high: 81, blurb: 'The highest voice. You shine on bright, soaring melodies.' },
+  alto: { low: 53, high: 74, blurb: 'A warm, rich lower voice. Altos hold the harmony together.' },
+  tenor: { low: 48, high: 69, blurb: 'The higher men\'s voice. Tenors carry exciting, ringing high notes.' },
+  bass: { low: 40, high: 62, blurb: 'The deepest voice. You\'re the foundation the whole choir stands on.' },
+};
+
 export function suggestVoice(low, high) {
-  const mid = (low + high) / 2;
   let best = 'alto', bestD = Infinity;
-  for (const [k, v] of Object.entries(VOICES)) {
-    const d = Math.abs((v.low + v.high) / 2 - mid);
+  for (const [k, v] of Object.entries(FULL_RANGES)) {
+    // Compare both ends, but the low end tells the most about voice type.
+    const d = 1.3 * Math.abs(v.low - low) + Math.abs(v.high - high);
     if (d < bestD) { bestD = d; best = k; }
   }
   return best;
+}
+
+// SVG piano keyboard from `from` to `to` (MIDI). Highlights a range and/or a live note.
+export function renderKeyboard({ from = 36, to = 84, lo = null, hi = null, current = null } = {}) {
+  const isBlack = (m) => [1, 3, 6, 8, 10].includes(((m % 12) + 12) % 12);
+  const whites = [];
+  for (let m = from; m <= to; m++) if (!isBlack(m)) whites.push(m);
+  const ww = 20, wh = 96, bw = 12, bh = 60;
+  const W = whites.length * ww;
+  const inRange = (m) => lo !== null && hi !== null && m >= lo && m <= hi;
+  const cur = current === null ? null : Math.round(current);
+  let s = `<svg class="keyboard" viewBox="0 0 ${W} ${wh + 18}" role="img" aria-label="Piano keyboard">`;
+  s += '<defs><linearGradient id="kg" x1="0" x2="1"><stop offset="0" stop-color="var(--brand)"/><stop offset="1" stop-color="var(--brand2)"/></linearGradient></defs>';
+  whites.forEach((m, i) => {
+    const cls = m === cur ? 'k-white cur' : inRange(m) ? 'k-white on' : 'k-white';
+    s += `<rect x="${i * ww}" y="0" width="${ww - 1}" height="${wh}" rx="3" class="${cls}"/>`;
+    if (m % 12 === 0) s += `<text x="${i * ww + ww / 2 - 0.5}" y="${wh + 14}" class="k-label">C${m / 12 - 1}</text>`;
+  });
+  whites.forEach((m, i) => {
+    const b = m + 1;
+    if (b <= to && isBlack(b)) {
+      const cls = b === cur ? 'k-black cur' : inRange(b) ? 'k-black on' : 'k-black';
+      s += `<rect x="${(i + 1) * ww - bw / 2 - 0.5}" y="0" width="${bw}" height="${bh}" rx="2" class="${cls}"/>`;
+    }
+  });
+  return s + '</svg>';
 }
 
 // Turn [{midi, beats}] into timed notes [{midi, start, dur}] at a tempo.

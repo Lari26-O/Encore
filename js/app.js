@@ -1,7 +1,7 @@
 // Encore: app shell, router and pages.
 import {
   VOICES, WARMUPS, warmupNotes, SCALES, scaleNotes, KEYS, buildSightMelody, renderStaff,
-  timeline, midiName, suggestVoice, MAJOR,
+  timeline, midiName, suggestVoice, MAJOR, FULL_RANGES, renderKeyboard,
 } from './music.js';
 import {
   getCtx, mic, stopAll, playNote, playChord, playBuffer, decodeBlob, extractContour,
@@ -30,6 +30,7 @@ function track(ctrl) { cleanup.push(() => ctrl.destroy()); return ctrl; }
 
 // ---------- Router ----------
 const routes = [
+  [/^welcome$/, welcome],
   [/^$/, home],
   [/^warmups$/, warmups],
   [/^warmup\/(.+)$/, warmupPractice],
@@ -54,6 +55,9 @@ async function route() {
   mic.stop();
   settings = loadSettings(); // pick up changes saved by other pages (e.g. Range Finder)
   const path = location.hash.replace(/^#\/?/, '');
+  // First visit: start with the welcome / find-your-range flow.
+  if (!settings.onboarded && path !== 'welcome') { location.replace('#/welcome'); return; }
+  document.body.classList.toggle('onboarding', path === 'welcome');
   const section = path.split('/')[0] || 'home';
   document.querySelectorAll('.nav a').forEach((a) => {
     const target = a.getAttribute('href').replace('#/', '') || 'home';
@@ -87,7 +91,7 @@ function home() {
         <div class="stat"><b>${streak(hist)}</b><span>day streak</span></div>
         <div class="stat"><b>${hist.length}</b><span>sessions</span></div>
         <div class="stat"><b>${avg ?? '-'}${avg !== null ? '%' : ''}</b><span>avg. accuracy</span></div>
-        <div class="stat voice-pill"><span>Voice part</span><b>${voice().label}</b><button class="link" data-open-settings>change</button></div>
+        <div class="stat voice-pill"><span>Voice part</span><b>${voice().label}</b>${settings.range ? `<span>Range ${midiName(settings.range.low)}–${midiName(settings.range.high)}</span>` : ''}<div class="pill-links"><a class="link" href="#/welcome">find my range</a><button class="link" data-open-settings>change</button></div></div>
       </div>
     </section>
     <h2 class="section-title">Today's plan</h2>
@@ -570,6 +574,190 @@ function tipsPage() {
     </div>`);
 }
 
+
+// ---------- Welcome: find your vocal range ----------
+function welcome() {
+  const st = { low: null, high: null };
+  let raf = 0;
+  const stopLoop = () => cancelAnimationFrame(raf);
+  cleanup.push(stopLoop);
+  const $ = h('<div class="welcome"><div id="wz"></div></div>');
+  const wz = $('#wz');
+  const steps = (n) => `<div class="steps" aria-label="Step ${n} of 3">${[1, 2, 3].map((i) => `<span class="${i <= n ? 'on' : ''}"></span>`).join('')}</div>`;
+
+  function intro() {
+    stopLoop();
+    mic.stop();
+    wz.innerHTML = `
+      <div class="welcome-card">
+        <div class="welcome-mark">${icon('mic')}</div>
+        <p class="eyebrow">Welcome to Encore</p>
+        <h1>Hey! Let's find <span class="grad">your vocal range.</span></h1>
+        <p class="lead">It takes about a minute. Sing your lowest note and your highest note, and Encore will show you your range and the voice part that fits you best. After that, every warm-up and exercise is set up for your voice.</p>
+        <div class="kb-wrap">${renderKeyboard({ from: 41, to: 79 })}</div>
+        <ul class="welcome-list">
+          <li><span>1</span>Find a quiet spot</li>
+          <li><span>2</span>Allow the microphone when asked</li>
+          <li><span>3</span>Sing on a relaxed "ah", no straining</li>
+        </ul>
+        <div class="row center"><button class="btn primary lg" id="go">${icon('mic')} Find my range</button></div>
+        <button class="link subtle" id="skip">I already know my voice part</button>
+      </div>`;
+    wz.querySelector('#go').onclick = () => capture('low');
+    wz.querySelector('#skip').onclick = pickPart;
+  }
+
+  function pickPart() {
+    stopLoop();
+    mic.stop();
+    wz.innerHTML = `
+      <div class="welcome-card">
+        <p class="eyebrow">Choose your voice part</p>
+        <h1>What do you sing?</h1>
+        <p class="lead">You can change this any time in Settings.</p>
+        <div class="part-grid">${Object.entries(VOICES).map(([k, v]) => `
+          <button class="part-option" data-p="${k}"><b>${v.label}</b><span>${midiName(FULL_RANGES[k].low)}–${midiName(FULL_RANGES[k].high)}</span></button>`).join('')}
+        </div>
+        <button class="link subtle" id="back">← Find my range instead</button>
+      </div>`;
+    wz.querySelectorAll('[data-p]').forEach((b) => b.onclick = () => finish(b.dataset.p));
+    wz.querySelector('#back').onclick = intro;
+  }
+
+  async function capture(which) {
+    stopLoop();
+    const low = which === 'low';
+    wz.innerHTML = `
+      <div class="welcome-card">
+        ${steps(low ? 1 : 2)}
+        <p class="eyebrow">${low ? 'Step 1 · Low notes' : 'Step 2 · High notes'}</p>
+        <h1>${low ? 'Sing your <span class="grad">lowest</span> comfortable note' : 'Now your <span class="grad">highest</span> comfortable note'}</h1>
+        <p class="lead">${low
+          ? 'Sing "ah" and slowly slide down. When it starts to feel hard, come back up a little and hold the lowest note that still feels easy.'
+          : 'Sing "ah" and slowly slide up. Stop before it hurts or cracks, and hold the highest note that still feels free. Head voice and falsetto count!'}</p>
+        <div class="capture">
+          <div class="cap-note" id="note">--</div>
+          <div class="hold"><div class="hold-bar" id="hold"></div></div>
+          <div class="cap-sub" id="sub">Start singing...</div>
+        </div>
+        <div class="kb-wrap" id="kb">${renderKeyboard({ from: 36, to: 84 })}</div>
+        <div class="cap-best">Your ${low ? 'lowest' : 'highest'} note: <b id="best">--</b></div>
+        <div class="row center">
+          <button class="btn ghost" id="back">← Back</button>
+          <button class="btn" id="reset">Start over</button>
+          <button class="btn primary lg" id="next" disabled>That's my ${low ? 'lowest' : 'highest'} →</button>
+        </div>
+      </div>`;
+    const q = (sel) => wz.querySelector(sel);
+    q('#back').onclick = () => (low ? intro() : capture('low'));
+    let best = null;
+    let hold = { ref: null, since: 0 };
+    let lastKey;
+    q('#reset').onclick = () => { best = null; q('#best').textContent = '--'; q('#next').disabled = true; lastKey = undefined; };
+    q('#next').onclick = () => {
+      if (low) { st.low = best; capture('high'); } else { st.high = best; results(); }
+    };
+    try { await mic.start(); } catch (e) {
+      q('#sub').innerHTML = '<span class="warn">Microphone blocked. Allow mic access in your browser (the icon in the address bar), then press Back and try again. Or pick your voice part yourself:</span>';
+      const b = document.createElement('button');
+      b.className = 'btn'; b.textContent = 'Choose my voice part';
+      b.onclick = pickPart;
+      q('#sub').after(b);
+      return;
+    }
+    const HOLD_MS = 450;
+    const loop = () => {
+      const r = mic.read();
+      const now = performance.now();
+      let progress = 0;
+      if (r.midi !== null && r.midi > 28 && r.midi < 98) {
+        const n = Math.round(r.midi);
+        q('#note').textContent = midiName(n);
+        if (hold.ref === null || Math.abs(r.midi - hold.ref) > 0.6) hold = { ref: r.midi, since: now };
+        progress = Math.min(1, (now - hold.since) / HOLD_MS);
+        if (progress >= 1) {
+          const cand = Math.round(hold.ref);
+          const valid = low || st.low === null || cand > st.low;
+          if (valid && (best === null || (low ? cand < best : cand > best))) {
+            best = cand;
+            q('#best').textContent = midiName(best);
+            q('#next').disabled = false;
+          }
+          q('#sub').textContent = best === cand ? `Got it! Can you go ${low ? 'lower' : 'higher'}? Only if it feels easy.` : 'Nice. Keep going, or press the button when you\'re done.';
+        } else {
+          q('#sub').textContent = 'Hold it steady...';
+        }
+        if (n !== lastKey) {
+          lastKey = n;
+          const range = best === null ? {} : low ? { lo: best, hi: best } : { lo: st.low, hi: best };
+          q('#kb').innerHTML = renderKeyboard({ from: 36, to: 84, current: n, ...range });
+        }
+      } else {
+        q('#note').textContent = '--';
+        hold = { ref: null, since: 0 };
+        if (lastKey !== null) {
+          lastKey = null;
+          const range = best === null ? {} : low ? { lo: best, hi: best } : { lo: st.low, hi: best };
+          q('#kb').innerHTML = renderKeyboard({ from: 36, to: 84, ...range });
+        }
+      }
+      q('#hold').style.width = `${progress * 100}%`;
+      raf = requestAnimationFrame(loop);
+    };
+    loop();
+  }
+
+  function results() {
+    stopLoop();
+    mic.stop();
+    const { low, high } = st;
+    const semis = high - low;
+    const part = suggestVoice(low, high);
+    const comment = semis < 7
+      ? 'That seems a bit small. It\'s easy to stop too early, so try again and slide a little further each way.'
+      : semis >= 24 ? 'That\'s a big range. Amazing!'
+      : semis >= 15 ? 'That\'s a really healthy range, and it grows as you practice.'
+      : 'A great starting point. Your range will grow as you practice!';
+    wz.innerHTML = `
+      <div class="welcome-card">
+        ${steps(3)}
+        <p class="eyebrow">Your results</p>
+        <h1>Your range is <span class="grad">${midiName(low)} – ${midiName(high)}</span></h1>
+        <p class="lead">That's ${semis + 1} notes, about ${(semis / 12).toFixed(1)} octaves. ${comment}</p>
+        <div class="kb-wrap">${renderKeyboard({ from: 36, to: 84, lo: low, hi: high })}</div>
+        <div class="part-result">
+          <small>You're probably a</small>
+          <b id="pname">${VOICES[part].label}</b>
+          <p id="pblurb">${FULL_RANGES[part].blurb}</p>
+        </div>
+        <p class="muted small center-text">Not quite right? Pick another part:</p>
+        <div class="part-chips">${Object.entries(VOICES).map(([k, v]) => `<button class="pchip ${k === part ? 'on' : ''}" data-p="${k}">${v.label}</button>`).join('')}</div>
+        <div class="row center">
+          <button class="btn ghost" id="redo">Try again</button>
+          <button class="btn primary lg" id="done">Start singing →</button>
+        </div>
+      </div>`;
+    let chosen = part;
+    wz.querySelectorAll('.pchip').forEach((b) => b.onclick = () => {
+      chosen = b.dataset.p;
+      wz.querySelectorAll('.pchip').forEach((x) => x.classList.toggle('on', x === b));
+      wz.querySelector('#pname').textContent = VOICES[chosen].label;
+      wz.querySelector('#pblurb').textContent = FULL_RANGES[chosen].blurb;
+    });
+    wz.querySelector('#redo').onclick = () => { st.low = st.high = null; capture('low'); };
+    wz.querySelector('#done').onclick = () => finish(chosen, { low, high });
+  }
+
+  function finish(part, range = null) {
+    settings = { ...loadSettings(), voice: part, onboarded: true };
+    if (range) settings.range = range;
+    saveSettings(settings);
+    location.hash = '#/';
+  }
+
+  intro();
+}
+
 // ---------- Tuner ----------
 async function tuner() {
   const $ = h(`
@@ -584,7 +772,7 @@ async function tuner() {
       <h3>Your range</h3>
       <div class="range-vals"><div><small>Lowest</small><b id="lo">--</b></div><div><small>Highest</small><b id="hi">--</b></div><div><small>Suggested part</small><b id="part">--</b></div></div>
       <div class="row"><button class="btn sm" id="reset">Reset range</button><button class="btn sm primary" id="use" disabled>Use this voice part</button></div>
-      <p class="muted">Hold each note for about half a second to count it. Only use notes that feel comfortable, not strained.</p>
+      <p class="muted">Hold each note for about half a second to count it. Only use notes that feel comfortable, not strained. Want step-by-step help? Try the <a href="#/welcome">guided range test</a>.</p>
     </div>`);
   let running = false, raf = 0, lo = null, hi = null, hold = { n: null, since: 0 };
   const loop = () => {
@@ -622,6 +810,7 @@ async function tuner() {
   $('#reset').onclick = () => { lo = hi = null; $('#lo').textContent = $('#hi').textContent = $('#part').textContent = '--'; $('#use').disabled = true; };
   $('#use').onclick = () => {
     settings.voice = suggestVoice(lo, hi);
+    settings.range = { low: lo, high: hi };
     saveSettings(settings);
     $('#use').textContent = `Set to ${VOICES[settings.voice].label}`;
   };
@@ -726,5 +915,4 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if
 document.querySelectorAll('[data-icon]').forEach((el) => { el.outerHTML = icon(el.dataset.icon); });
 applyTheme();
 
-if (!settings.onboarded) setTimeout(openSettings, 400);
 route();
