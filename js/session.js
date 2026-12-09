@@ -1,12 +1,18 @@
 // Practice engine: "Listen" then "Your Turn". Handles count-in, live pitch
 // tracking, scoring and the Coach's feedback. Every practice screen uses this.
-import { getCtx, mic, stopAll, playNotes, playNote, playClick, playBuffer, Recorder, micErrorMessage } from './audio.js';
+import { getCtx, mic, stopAll, playNotes, playNote, playClick, playBuffer, Recorder, micErrorMessage, startMic } from './audio.js';
 import { Lane } from './lane.js';
 import { midiName, wrapSemis } from './music.js';
 import { loadSettings, addHistory } from './store.js';
 import { icon } from './icons.js';
 
 const LATENCY = 0.06; // rough mic latency compensation (seconds)
+
+// Takes are timed with the device clock, not the audio clock: if a browser keeps
+// audio paused (Safari can), the take still runs and the mic still scores.
+const wall = () => performance.now() / 1000;
+// Convert a device-clock time into audio-clock time for scheduling sounds.
+const toAudio = (c, w) => c.currentTime + (w - wall());
 
 // ---------- Scoring ----------
 export function scoreTake(notes, trail, { octaveFree = true, tolerance = 50, slack = 0.15 } = {}) {
@@ -65,7 +71,7 @@ export function coach(result, notes) {
   const sung = pn.filter((p) => p.n > 3 && p.median !== null && Math.abs(p.median) < 150);
   const s = result.score;
   if (!pn.some((p) => p.n > 3)) {
-    return [{ kind: 'info', text: 'I couldn\'t hear you. Check that the mic is allowed, move closer, and sing a little louder.' }];
+    return [{ kind: 'info', text: 'I couldn\'t hear you. Check that the mic is allowed, move closer, and sing a little louder. Still stuck? Open the <a href="#/miccheck">Mic Check</a>.' }];
   }
   if (s >= 90) tips.push({ kind: 'good', text: 'Excellent! Your pitch was right on. Try the next key up or a harder level.' });
   else if (s >= 75) tips.push({ kind: 'good', text: 'Really solid. A few notes to polish and this will be performance-ready.' });
@@ -158,14 +164,15 @@ export function mountPractice(el, opts) {
   async function listen() {
     stop();
     const c = getCtx();
-    const t0 = c.currentTime + 0.15;
+    const w0 = wall() + 0.15;
+    const t0 = toAudio(c, w0);
     let dur;
     if (opts.listen) dur = await opts.listen(t0);
     else { playNotes(notes, t0); dur = duration(); }
     setState('listening');
     $('.live-msg').textContent = 'Listen closely...';
     const tick = () => {
-      const t = c.currentTime - t0;
+      const t = wall() - w0;
       lane.t = Math.max(0, t);
       lane.draw();
       if (opts.onTick) opts.onTick(t, notes);
@@ -178,7 +185,7 @@ export function mountPractice(el, opts) {
   async function yourTurn() {
     stop();
     $('.result').innerHTML = '';
-    try { await mic.start(); } catch (e) {
+    try { await startMic(); } catch (e) {
       $('.live-msg').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`;
       return;
     }
@@ -187,7 +194,8 @@ export function mountPractice(el, opts) {
     const bpm = opts.bpm || 0;
     const spb = bpm ? 60 / bpm : 0.5;
     const beats = 4;
-    const t0 = now + 0.25 + beats * spb;
+    const w0 = wall() + 0.25 + beats * spb;
+    const t0 = toAudio(c, w0);
     if (opts.cue !== false && notes.length && !opts.playAlong) playNote(notes[0].midi, now + 0.1, Math.min(1.2, beats * spb * 0.6), 0.2);
     if (opts.beforeSing) opts.beforeSing(now + 0.1);
     for (let k = beats; k >= 1; k--) playClick(t0 - k * spb, k === beats);
@@ -200,11 +208,11 @@ export function mountPractice(el, opts) {
     const cd = $('.countdown');
     cd.hidden = false;
     const tick = () => {
-      const tnow = c.currentTime;
-      const t = tnow - t0 - LATENCY;
+      const tnow = wall();
+      const t = tnow - w0 - LATENCY;
       const r = mic.read();
       if (t < 0) {
-        const left = Math.ceil((t0 - tnow) / spb);
+        const left = Math.ceil((w0 - tnow) / spb);
         cd.textContent = left > 0 ? left : '';
         $('.live-msg').textContent = 'Get ready...';
       } else {

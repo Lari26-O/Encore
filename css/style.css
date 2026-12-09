@@ -401,3 +401,14 @@ svg.keyboard { display: block; width: 100%; min-width: 0; height: auto; max-heig
   .nav a { padding: 8px 9px; }
   .nav a .ico { display: none; }
 }
+.tap-overlay { position: fixed; inset: 0; z-index: 100; background: rgba(13, 11, 30, 0.55); backdrop-filter: blur(6px); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: #fff; text-align: center; padding: 20px; cursor: pointer; }
+.tap-overlay p { margin: 0; opacity: 0.9; }
+.big-level { max-width: 420px; margin-top: 18px; }
+.big-level b { min-width: 56px; text-align: right; color: var(--ink); }
+.check-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 20px auto; max-width: 520px; }
+.check-grid div { background: var(--card2); border-radius: 12px; padding: 10px; }
+.check-grid small { display: block; color: var(--muted); font-size: 12px; }
+.check-grid b { font-size: 16px; }
+.ok-t { color: var(--good); }
+.bad-t { color: var(--bad); }
+.diag { background: var(--card2); border-radius: 10px; padding: 12px; font-size: 12px; white-space: pre-wrap; word-break: break-all; margin: 8px 0 0; }

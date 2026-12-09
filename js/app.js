@@ -5,7 +5,7 @@ import {
 } from './music.js';
 import {
   getCtx, mic, stopAll, playNote, playChord, playBuffer, decodeBlob, extractContour,
-  contourToNotes, splitPhrases, Recorder, setGuideVolume, micErrorMessage,
+  contourToNotes, splitPhrases, Recorder, setGuideVolume, micErrorMessage, startMic, audioInfo,
 } from './audio.js';
 import { mountPractice } from './session.js';
 import { icon } from './icons.js';
@@ -45,6 +45,7 @@ const routes = [
   [/^audition\/mock$/, mockPage],
   [/^audition\/tips$/, tipsPage],
   [/^tuner$/, tuner],
+  [/^miccheck$/, micCheck],
   [/^progress$/, progress],
 ];
 
@@ -658,7 +659,7 @@ function welcome() {
     q('#next').onclick = () => {
       if (low) { st.low = best; capture('high'); } else { st.high = best; results(); }
     };
-    try { await mic.start(); } catch (e) {
+    try { await startMic(); } catch (e) {
       q('#sub').innerHTML = `<span class="warn">${micErrorMessage(e)} Then press Back and try again, or pick your voice part yourself:</span>`;
       const b = document.createElement('button');
       b.className = 'btn'; b.textContent = 'Choose my voice part';
@@ -776,7 +777,7 @@ async function tuner() {
       <h3>Your range</h3>
       <div class="range-vals"><div><small>Lowest</small><b id="lo">--</b></div><div><small>Highest</small><b id="hi">--</b></div><div><small>Suggested part</small><b id="part">--</b></div></div>
       <div class="row"><button class="btn sm" id="reset">Reset range</button><button class="btn sm primary" id="use" disabled>Use this voice part</button></div>
-      <p class="muted">Hold each note for about half a second to count it. Only use notes that feel comfortable, not strained. Want step-by-step help? Try the <a href="#/welcome">guided range test</a>.</p>
+      <p class="muted">Hold each note for about half a second to count it. Only use notes that feel comfortable, not strained. Want step-by-step help? Try the <a href="#/welcome">guided range test</a>. Mic acting up? Open the <a href="#/miccheck">Mic Check</a>.</p>
     </div>`);
   let running = false, raf = 0, lo = null, hi = null, hold = { n: null, since: 0 };
   const loop = () => {
@@ -808,7 +809,7 @@ async function tuner() {
   };
   $('#go').onclick = async () => {
     if (running) { running = false; cancelAnimationFrame(raf); mic.stop(); $('#go').innerHTML = `${icon('mic')} Start`; return; }
-    try { await mic.start(); } catch (e) { $('#tc').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`; return; }
+    try { await startMic(); } catch (e) { $('#tc').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`; return; }
     running = true;
     $('#go').innerHTML = `${icon('stop')} Stop`;
     loop();
@@ -819,6 +820,80 @@ async function tuner() {
     settings.range = { low: lo, high: hi };
     saveSettings(settings);
     $('#use').textContent = `Set to ${VOICES[settings.voice].label}`;
+  };
+  cleanup.push(() => cancelAnimationFrame(raf));
+}
+
+
+// ---------- Mic Check (diagnostics) ----------
+function micCheck() {
+  const $ = h(`
+    <div class="page-head"><h1>Mic Check</h1><p>Make sure Encore can hear you. Press Start and sing or hum for a few seconds. If something isn't working, take a screenshot of this page and send it to the Encore team.</p></div>
+    <div class="tuner">
+      <div class="tuner-note" id="mn">--</div>
+      <div class="tuner-cents" id="ms">Press Start, then sing a steady "ah"</div>
+      <div class="mic-level big-level"><span>Level</span><div class="level static"><div class="level-bar" id="ml"></div></div><b id="mdb">-- dB</b></div>
+      <div class="check-grid">
+        <div><small>Hearing sound</small><b id="c-sound">--</b></div>
+        <div><small>Pitch detected</small><b id="c-pitch">--</b></div>
+        <div><small>Audio engine</small><b id="c-engine">--</b></div>
+      </div>
+      <div class="row center">
+        <button class="btn primary lg" id="go">${icon('mic')} Start</button>
+        <button class="btn" id="tone">${icon('volume')} Test speaker</button>
+      </div>
+      <p class="muted small" id="verdict"></p>
+    </div>
+    <div class="range-card">
+      <h3>Technical details</h3>
+      <pre class="diag" id="diag">Press Start to collect details.</pre>
+      <div class="row"><button class="btn sm" id="copy">Copy details</button></div>
+    </div>`);
+  let raf = 0, running = false, frames = 0, sound = 0, pitched = 0;
+  const show = () => {
+    const info = { ...audioInfo(), framesChecked: frames, soundPct: frames ? Math.round((100 * sound) / frames) : 0, pitchPct: frames ? Math.round((100 * pitched) / frames) : 0 };
+    $('#diag').textContent = Object.entries(info).map(([k, v]) => `${k}: ${v}`).join('\n');
+    return info;
+  };
+  const loop = () => {
+    const r = mic.read();
+    frames++;
+    const db = r.rms > 0 ? 20 * Math.log10(r.rms) : -100;
+    if (r.rms > 0.003) sound++;
+    if (r.midi !== null) pitched++;
+    $('#ml').style.width = `${Math.min(100, Math.sqrt(r.rms || 0) * 260)}%`;
+    $('#mdb').textContent = `${Math.max(-99, Math.round(db))} dB`;
+    $('#mn').textContent = r.midi !== null ? midiName(r.midi) : '--';
+    const recent = frames > 60;
+    $('#c-sound').innerHTML = r.rms > 0.003 ? '<span class="ok-t">Yes</span>' : r.dead ? '<span class="bad-t">No sound</span>' : '<span class="muted">Quiet</span>';
+    $('#c-pitch').innerHTML = r.midi !== null ? `<span class="ok-t">${midiName(r.midi)}</span>` : '<span class="muted">--</span>';
+    const info = audioInfo();
+    $('#c-engine').innerHTML = info.contextState === 'running' ? '<span class="ok-t">Running</span>' : `<span class="bad-t">${info.contextState}</span>`;
+    if (recent && frames % 30 === 0) {
+      const s = show();
+      $('#verdict').innerHTML = s.contextState !== 'running'
+        ? 'Audio is paused. Tap the screen once.'
+        : s.soundPct < 5 ? 'Encore isn\'t hearing anything. Check that the mic is allowed and nothing is covering it.'
+        : s.pitchPct < 10 ? 'Encore hears sound but can\'t find a pitch yet. Sing a steady, clear "ah" a little closer to the mic.'
+        : '<span class="ok-t">Your mic is working!</span>';
+    }
+    raf = requestAnimationFrame(loop);
+  };
+  $('#go').onclick = async () => {
+    if (running) { running = false; cancelAnimationFrame(raf); mic.stop(); $('#go').innerHTML = `${icon('mic')} Start`; show(); return; }
+    try { await startMic(); } catch (e) {
+      $('#ms').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`;
+      $('#diag').textContent = `error: ${e && e.name} ${e && e.message}\n` + Object.entries(audioInfo()).map(([k, v]) => `${k}: ${v}`).join('\n');
+      return;
+    }
+    running = true; frames = sound = pitched = 0;
+    $('#ms').textContent = 'Sing a steady "ah"...';
+    $('#go').innerHTML = `${icon('stop')} Stop`;
+    loop();
+  };
+  $('#tone').onclick = () => { const c = getCtx(); playNote(69, c.currentTime + 0.05, 0.8); };
+  $('#copy').onclick = async () => {
+    try { await navigator.clipboard.writeText($('#diag').textContent); $('#copy').textContent = 'Copied!'; } catch (e) { $('#copy').textContent = 'Select the text and copy it'; }
   };
   cleanup.push(() => cancelAnimationFrame(raf));
 }
@@ -862,7 +937,7 @@ function openSettings() {
         <option value="auto" ${settings.theme === 'auto' ? 'selected' : ''}>Match my device</option>
       </select></label>
       <label>Voice part<select id="s-voice">${Object.entries(VOICES).map(([k, v]) => `<option value="${k}" ${k === settings.voice ? 'selected' : ''}>${v.label} (${midiName(v.low)}–${midiName(v.high)})</option>`).join('')}</select></label>
-      <p class="muted small">Not sure? Use the <a href="#/tuner" data-close>Range Finder</a>.</p>
+      <p class="muted small">Not sure? Use the <a href="#/welcome" data-close>range test</a>. Mic not working? Try the <a href="#/miccheck" data-close>Mic Check</a>.</p>
       <label>Scoring strictness<select id="s-tol">
         <option value="75" ${settings.tolerance === 75 ? 'selected' : ''}>Relaxed (beginner)</option>
         <option value="50" ${settings.tolerance === 50 ? 'selected' : ''}>Normal</option>

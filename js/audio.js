@@ -85,7 +85,7 @@ export function stopAll() {
 }
 
 // ---------- YIN pitch detection ----------
-export function yin(buf, sr, { minF = 70, maxF = 1100, threshold = 0.15, minRms = 0.008 } = {}) {
+export function yin(buf, sr, { minF = 70, maxF = 1100, threshold = 0.15, minRms = 0.008, fallback = 0 } = {}) {
   const n = buf.length;
   let rms = 0;
   for (let i = 0; i < n; i++) rms += buf[i] * buf[i];
@@ -116,6 +116,13 @@ export function yin(buf, sr, { minF = 70, maxF = 1100, threshold = 0.15, minRms 
       tau = t;
       break;
     }
+  }
+  if (tau < 0 && fallback) {
+    // Real voices in real rooms are noisier than test tones: accept the deepest
+    // dip if it's still clearly periodic.
+    let best = tauMin;
+    for (let t = tauMin + 1; t <= tauMax; t++) if (d[t] < d[best]) best = t;
+    if (d[best] < fallback) tau = best;
   }
   if (tau < 0) return { freq: null, rms, clarity: 0 };
   const x0 = d[tau - 1], x1 = d[tau], x2 = d[tau + 1];
@@ -163,7 +170,7 @@ export class Mic {
     // the mic turned on (the hardware switches sample rate). Rebuild it to match.
     const track = this.stream.getAudioTracks()[0];
     const rate = track && track.getSettings ? track.getSettings().sampleRate : undefined;
-    if (IS_SAFARI || (rate && ctx && rate !== ctx.sampleRate)) resetCtx(rate);
+    if (rate && ctx && rate !== ctx.sampleRate) resetCtx(rate);
     if (track) track.onended = () => { this.stream = null; };
     this.recoveries = 0;
     this.silentFrames = 0;
@@ -224,13 +231,13 @@ export class Mic {
     for (let i = 0; i < this.raw.length; i += 16) peak = Math.max(peak, Math.abs(this.raw[i]));
     if (peak === 0) { if (++this.silentFrames > 120) this.recover(); } else this.silentFrames = 0;
     for (let i = 0; i < this.dec.length; i++) this.dec[i] = (this.raw[2 * i] + this.raw[2 * i + 1]) * 0.5;
-    const r = yin(this.dec, ctx.sampleRate / 2, { minRms: 0.005 });
+    const r = yin(this.dec, ctx.sampleRate / 2, { minRms: 0.003, threshold: 0.2, fallback: 0.4 });
     const midi = r.freq ? freqToMidi(r.freq) : null;
     this.history.push(midi);
     if (this.history.length > 3) this.history.shift();
     const voiced = this.history.filter((m) => m !== null);
     let smooth = null;
-    if (midi !== null && voiced.length >= 2) {
+    if (midi !== null && voiced.length >= 1) {
       const sorted = [...voiced].sort((a, b) => a - b);
       smooth = sorted[Math.floor(sorted.length / 2)];
       // follow quick real changes instead of lagging behind a jump
@@ -251,6 +258,46 @@ export class Mic {
 }
 
 export const mic = new Mic();
+
+export const audioRunning = () => !!ctx && ctx.state === 'running';
+
+// Start the mic and make sure audio is really running. If the browser still has
+// audio paused (Safari does this), ask for one tap, which is what unlocks it.
+export async function startMic() {
+  await mic.start();
+  if (audioRunning()) return;
+  try { await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 400))]); } catch (e) { /* ignore */ }
+  if (audioRunning()) return;
+  await new Promise((resolve) => {
+    const el = document.createElement('div');
+    el.className = 'tap-overlay';
+    el.innerHTML = '<button class="btn primary lg">Tap to start the mic</button><p>Your browser needs one more tap to turn on sound.</p>';
+    el.addEventListener('click', async () => {
+      try { await ctx.resume(); } catch (e) { /* ignore */ }
+      mic.buildGraph();
+      el.remove();
+      resolve();
+    });
+    document.body.appendChild(el);
+  });
+}
+
+export function audioInfo() {
+  const track = mic.stream && mic.stream.getAudioTracks()[0];
+  const set = track && track.getSettings ? track.getSettings() : {};
+  return {
+    browser: navigator.userAgent,
+    contextState: ctx ? ctx.state : 'none',
+    contextRate: ctx ? ctx.sampleRate : null,
+    micRate: set.sampleRate ?? 'unknown',
+    echoCancellation: set.echoCancellation ?? 'unknown',
+    noiseSuppression: set.noiseSuppression ?? 'unknown',
+    autoGainControl: set.autoGainControl ?? 'unknown',
+    trackState: track ? `${track.readyState}${track.muted ? ' (muted)' : ''}` : 'none',
+    defaultSettings: !!mic.plain,
+    repairs: mic.recoveries || 0,
+  };
+}
 
 // ---------- Guide synth ----------
 export function playNote(midi, when, dur, vol = 0.22) {
@@ -437,7 +484,7 @@ export function pickMime() {
 
 export class Recorder {
   async start() {
-    await mic.start();
+    await startMic();
     this.chunks = [];
     const mime = pickMime();
     this.rec = new MediaRecorder(mic.stream, mime ? { mimeType: mime } : undefined);
