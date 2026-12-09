@@ -5,7 +5,7 @@ import {
 } from './music.js';
 import {
   getCtx, mic, stopAll, playNote, playChord, playBuffer, decodeBlob, extractContour,
-  contourToNotes, splitPhrases, Recorder, setGuideVolume,
+  contourToNotes, splitPhrases, Recorder, setGuideVolume, micErrorMessage,
 } from './audio.js';
 import { mountPractice } from './session.js';
 import { icon } from './icons.js';
@@ -184,7 +184,7 @@ function openRecorder(panel, onSave) {
   q('#rgo').onclick = async () => {
     if (!rec) {
       rec = new Recorder();
-      try { await rec.start(); } catch (e) { alert('Microphone blocked. Allow mic access and try again.'); rec = null; return; }
+      try { await rec.start(); } catch (e) { q('#rtime').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`; rec = null; return; }
       const t0 = Date.now();
       timer = setInterval(() => { q('#rtime').textContent = `${((Date.now() - t0) / 1000).toFixed(0)}s`; }, 250);
       q('#rgo').innerHTML = `${icon('stop')} Stop`;
@@ -639,6 +639,7 @@ function welcome() {
           <div class="cap-note" id="note">--</div>
           <div class="hold"><div class="hold-bar" id="hold"></div></div>
           <div class="cap-sub" id="sub">Start singing...</div>
+          <div class="mic-level"><span>Mic</span><div class="level static"><div class="level-bar" id="lvl"></div></div></div>
         </div>
         <div class="kb-wrap" id="kb">${renderKeyboard({ from: 36, to: 84 })}</div>
         <div class="cap-best">Your ${low ? 'lowest' : 'highest'} note: <b id="best">--</b></div>
@@ -658,7 +659,7 @@ function welcome() {
       if (low) { st.low = best; capture('high'); } else { st.high = best; results(); }
     };
     try { await mic.start(); } catch (e) {
-      q('#sub').innerHTML = '<span class="warn">Microphone blocked. Allow mic access in your browser (the icon in the address bar), then press Back and try again. Or pick your voice part yourself:</span>';
+      q('#sub').innerHTML = `<span class="warn">${micErrorMessage(e)} Then press Back and try again, or pick your voice part yourself:</span>`;
       const b = document.createElement('button');
       b.className = 'btn'; b.textContent = 'Choose my voice part';
       b.onclick = pickPart;
@@ -670,6 +671,8 @@ function welcome() {
       const r = mic.read();
       const now = performance.now();
       let progress = 0;
+      q('#lvl').style.width = `${Math.min(100, Math.sqrt(r.rms || 0) * 260)}%`;
+      if (r.dead) q('#sub').innerHTML = '<span class="warn">No sound is coming from the mic. Press Back, then try again.</span>';
       if (r.midi !== null && r.midi > 28 && r.midi < 98) {
         const n = Math.round(r.midi);
         q('#note').textContent = midiName(n);
@@ -766,6 +769,7 @@ async function tuner() {
       <div class="tuner-note" id="tn">--</div>
       <div class="tuner-cents" id="tc">Press start and sing</div>
       <div class="meter big"><div class="meter-mid"></div><div class="meter-dot" id="td"></div></div>
+      <div class="mic-level"><span>Mic</span><div class="level static"><div class="level-bar" id="tl"></div></div></div>
       <div class="row center"><button class="btn primary lg" id="go">${icon('mic')} Start</button></div>
     </div>
     <div class="range-card">
@@ -777,6 +781,7 @@ async function tuner() {
   let running = false, raf = 0, lo = null, hi = null, hold = { n: null, since: 0 };
   const loop = () => {
     const r = mic.read();
+    $('#tl').style.width = `${Math.min(100, Math.sqrt(r.rms || 0) * 260)}%`;
     if (r.midi !== null) {
       const n = Math.round(r.midi);
       const cents = Math.round((r.midi - n) * 100);
@@ -803,7 +808,7 @@ async function tuner() {
   };
   $('#go').onclick = async () => {
     if (running) { running = false; cancelAnimationFrame(raf); mic.stop(); $('#go').innerHTML = `${icon('mic')} Start`; return; }
-    try { await mic.start(); } catch (e) { $('#tc').textContent = 'Microphone blocked. Allow mic access and try again.'; return; }
+    try { await mic.start(); } catch (e) { $('#tc').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`; return; }
     running = true;
     $('#go').innerHTML = `${icon('stop')} Stop`;
     loop();

@@ -1,6 +1,6 @@
 // Practice engine: "Listen" then "Your Turn". Handles count-in, live pitch
 // tracking, scoring and the Coach's feedback. Every practice screen uses this.
-import { getCtx, mic, stopAll, playNotes, playNote, playClick, playBuffer, Recorder } from './audio.js';
+import { getCtx, mic, stopAll, playNotes, playNote, playClick, playBuffer, Recorder, micErrorMessage } from './audio.js';
 import { Lane } from './lane.js';
 import { midiName, wrapSemis } from './music.js';
 import { loadSettings, addHistory } from './store.js';
@@ -111,7 +111,7 @@ export function mountPractice(el, opts) {
     <div class="practice">
       <div class="lane-wrap"><canvas class="lane"></canvas><div class="countdown" hidden></div></div>
       <div class="live">
-        <div class="live-note">--</div>
+        <div class="live-note"><span class="ln">--</span><div class="level" title="Mic level"><div class="level-bar"></div></div></div>
         <div class="meter"><div class="meter-mid"></div><div class="meter-dot"></div></div>
         <div class="live-msg">Press <b>Listen</b>, then <b>Your Turn</b>.</div>
       </div>
@@ -179,7 +179,7 @@ export function mountPractice(el, opts) {
     stop();
     $('.result').innerHTML = '';
     try { await mic.start(); } catch (e) {
-      $('.live-msg').innerHTML = '<span class="warn">Microphone blocked. Allow mic access in your browser (the icon in the address bar) and try again.</span>';
+      $('.live-msg').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`;
       return;
     }
     const c = getCtx();
@@ -192,7 +192,7 @@ export function mountPractice(el, opts) {
     if (opts.beforeSing) opts.beforeSing(now + 0.1);
     for (let k = beats; k >= 1; k--) playClick(t0 - k * spb, k === beats);
     if (opts.playAlong) playing = playBuffer(opts.playAlong.buffer, t0, opts.playAlong.offset || 0, opts.playAlong.duration);
-    if (opts.record) { recorder = new Recorder(); await recorder.start(); }
+    if (opts.record) { recorder = new Recorder(); try { await recorder.start(); } catch (e) { recorder = null; } }
     lane.trail = [];
     lane.results = null;
     lane.hideTargets = !!opts.hideTargets;
@@ -223,7 +223,8 @@ export function mountPractice(el, opts) {
   }
 
   function updateLive(r, t) {
-    const noteEl = $('.live-note'), dot = $('.meter-dot'), msg = $('.live-msg');
+    const noteEl = $('.live-note .ln'), dot = $('.meter-dot'), msg = $('.live-msg');
+    $('.level-bar').style.width = `${Math.min(100, Math.sqrt(r.rms || 0) * 260)}%`;
     if (r.midi === null) {
       noteEl.textContent = '--';
       dot.style.opacity = 0.2;

@@ -5,6 +5,35 @@ import { freqToMidi, midiToFreq } from './music.js';
 let ctx = null;
 let bus = null;
 
+const UA = navigator.userAgent || '';
+export const IS_IOS = /iPad|iPhone|iPod/.test(UA) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+export const IS_SAFARI = IS_IOS || (/Safari/.test(UA) && !/Chrome|Chromium|CriOS|FxiOS|Edg|Android/.test(UA));
+const IS_ANDROID = /Android/.test(UA);
+const IN_APP = /Instagram|FBAN|FBAV|Snapchat|TikTok|musical_ly|Line\/|GSA\//.test(UA);
+
+// Friendly, device-specific instructions for every way the mic can fail.
+export function micErrorMessage(e) {
+  const name = (e && e.name) || '';
+  const howToAllow = IS_IOS
+    ? 'On iPhone/iPad: tap <b>aA</b> (or the icon) in the address bar → <b>Website Settings</b> → <b>Microphone: Allow</b>. Also check <b>Settings → Apps → Safari → Microphone</b>.'
+    : IS_ANDROID
+      ? 'On Android: tap the icon left of the address → <b>Permissions</b> → <b>Microphone: Allow</b>. Also check that Chrome is allowed to use the mic in your phone\'s Settings.'
+      : 'Click the lock or mic icon in the address bar and set <b>Microphone</b> to <b>Allow</b>, then reload the page. On a Mac, also check <b>System Settings → Privacy & Security → Microphone</b> for your browser.';
+  if (name === 'NoSupport' || IN_APP) {
+    return 'This browser can\'t use the microphone. Open Encore in <b>Safari</b> or <b>Chrome</b> instead (not inside Instagram, TikTok or another app).';
+  }
+  if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') {
+    return `Encore isn't allowed to use the microphone. ${howToAllow}`;
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No microphone was found. Plug in headphones with a mic or use a device with a built-in microphone.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError') {
+    return 'The microphone is busy. Close other apps or tabs using it (FaceTime, Zoom, voice memos...) and try again.';
+  }
+  return `The microphone couldn't start. ${howToAllow}`;
+}
+
 function makeCtx(opts) {
   const AC = window.AudioContext || window.webkitAudioContext;
   try { return opts ? new AC(opts) : new AC(); } catch (e) { return new AC(); }
@@ -114,10 +143,28 @@ export class Mic {
       return;
     }
     this.stream = null;
-    getCtx();
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    });
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const err = new Error('Microphone not supported');
+      err.name = 'NoSupport';
+      throw err;
+    }
+    getCtx(); // unlock audio during the tap, before the permission prompt
+    const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio: this.plain ? true : raw });
+    } catch (e) {
+      // Some devices reject these settings; retry with the browser's defaults.
+      if (e && (e.name === 'OverconstrainedError' || e.name === 'ConstraintNotSatisfiedError' || e.name === 'TypeError')) {
+        this.plain = true;
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } else throw e;
+    }
+    // Safari can hand a silent stream to an audio context that was created before
+    // the mic turned on (the hardware switches sample rate). Rebuild it to match.
+    const track = this.stream.getAudioTracks()[0];
+    const rate = track && track.getSettings ? track.getSettings().sampleRate : undefined;
+    if (IS_SAFARI || (rate && ctx && rate !== ctx.sampleRate)) resetCtx(rate);
+    if (track) track.onended = () => { this.stream = null; };
     this.recoveries = 0;
     this.silentFrames = 0;
     this.buildGraph();
@@ -157,6 +204,7 @@ export class Mic {
     if (this.recoveries >= 2) {
       // Rebuilding the context mid-take would break timing, so do it on the next start.
       this.needReset = this.stream.getAudioTracks()[0]?.getSettings?.().sampleRate || true;
+      this.plain = true; // next time, let the browser pick its own mic settings
     }
     this.buildGraph();
     this.resume();
