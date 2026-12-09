@@ -5,9 +5,30 @@ import { freqToMidi, midiToFreq } from './music.js';
 let ctx = null;
 let bus = null;
 
+function makeCtx(opts) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  try { return opts ? new AC(opts) : new AC(); } catch (e) { return new AC(); }
+}
+
 export function getCtx() {
-  if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
-  if (ctx.state === 'suspended') ctx.resume();
+  if (!ctx) ctx = makeCtx();
+  // Safari (iPhone/iPad) can leave the context 'suspended' or 'interrupted',
+  // e.g. right after the microphone turns on. Anything but 'running' needs a resume.
+  if (ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(() => {});
+  return ctx;
+}
+
+// iOS only lets audio start from a tap, so resume on every touch/click.
+['pointerdown', 'touchend', 'click', 'keydown'].forEach((ev) => document.addEventListener(ev, () => {
+  if (ctx && ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(() => {});
+}, { passive: true, capture: true }));
+
+// Replace the audio context (used to recover a silent mic on Safari).
+function resetCtx(sampleRate) {
+  const old = ctx;
+  ctx = makeCtx(sampleRate ? { sampleRate } : undefined);
+  bus = null;
+  if (old) old.close().catch(() => {});
   return ctx;
 }
 
@@ -79,26 +100,83 @@ export class Mic {
   constructor() { this.stream = null; this.history = []; }
   get active() { return !!this.stream; }
 
+  get dead() { const f = this.silentFrames || 0; return f > 120 || (this.recoveries > 0 && f > 10) || !!this.needReset; }
+
   async start() {
-    if (this.stream) return;
-    const c = getCtx();
+    if (this.needReset) {
+      const rate = typeof this.needReset === 'number' ? this.needReset : undefined;
+      this.stop();
+      resetCtx(rate);
+      this.needReset = null;
+    }
+    if (this.stream && this.stream.getAudioTracks().some((t) => t.readyState === 'live')) {
+      await this.resume();
+      return;
+    }
+    this.stream = null;
+    getCtx();
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
     });
+    this.recoveries = 0;
+    this.silentFrames = 0;
+    this.buildGraph();
+    await this.resume();
+  }
+
+  // Turning the mic on can pause audio on iOS, so make sure it's running again.
+  async resume() {
+    const c = getCtx();
+    if (c.state !== 'running') { try { await c.resume(); } catch (e) { /* ignore */ } }
+  }
+
+  buildGraph() {
+    const c = getCtx();
+    try { this.src && this.src.disconnect(); } catch (e) { /* ignore */ }
+    try { this.sink && this.sink.disconnect(); } catch (e) { /* ignore */ }
     this.src = c.createMediaStreamSource(this.stream);
     this.an = c.createAnalyser();
     this.an.fftSize = 2048;
     this.src.connect(this.an);
+    // Safari only processes nodes that lead to the speakers, so connect the
+    // analyser to a muted gain node (you won't hear yourself).
+    this.sink = c.createGain();
+    this.sink.gain.value = 0;
+    this.an.connect(this.sink).connect(c.destination);
     this.raw = new Float32Array(this.an.fftSize);
+    this.bytes = new Uint8Array(this.an.fftSize);
     this.dec = new Float32Array(this.an.fftSize / 2);
+  }
+
+  // If the mic delivers pure digital silence, rebuild the audio path. The second
+  // attempt also matches the context's sample rate to the mic (fixes some Safari versions).
+  recover() {
+    this.recoveries = (this.recoveries || 0) + 1;
+    this.silentFrames = 0;
+    if (this.recoveries > 3) return;
+    if (this.recoveries >= 2) {
+      // Rebuilding the context mid-take would break timing, so do it on the next start.
+      this.needReset = this.stream.getAudioTracks()[0]?.getSettings?.().sampleRate || true;
+    }
+    this.buildGraph();
+    this.resume();
   }
 
   // Returns { midi (smoothed, or null), freq, rms }
   read() {
     if (!this.an) return { midi: null, rms: 0 };
-    this.an.getFloatTimeDomainData(this.raw);
+    if (ctx.state !== 'running') ctx.resume().catch(() => {});
+    if (this.an.getFloatTimeDomainData) this.an.getFloatTimeDomainData(this.raw);
+    else {
+      this.an.getByteTimeDomainData(this.bytes);
+      for (let i = 0; i < this.raw.length; i++) this.raw[i] = (this.bytes[i] - 128) / 128;
+    }
+    // Detect a dead (all-zero) input, which is what a stalled Safari graph produces.
+    let peak = 0;
+    for (let i = 0; i < this.raw.length; i += 16) peak = Math.max(peak, Math.abs(this.raw[i]));
+    if (peak === 0) { if (++this.silentFrames > 120) this.recover(); } else this.silentFrames = 0;
     for (let i = 0; i < this.dec.length; i++) this.dec[i] = (this.raw[2 * i] + this.raw[2 * i + 1]) * 0.5;
-    const r = yin(this.dec, ctx.sampleRate / 2);
+    const r = yin(this.dec, ctx.sampleRate / 2, { minRms: 0.005 });
     const midi = r.freq ? freqToMidi(r.freq) : null;
     this.history.push(midi);
     if (this.history.length > 3) this.history.shift();
@@ -110,13 +188,14 @@ export class Mic {
       // follow quick real changes instead of lagging behind a jump
       if (Math.abs(midi - smooth) > 1.5 && voiced.length < 3) smooth = midi;
     }
-    return { midi: smooth, rawMidi: midi, freq: r.freq, rms: r.rms };
+    return { midi: smooth, rawMidi: midi, freq: r.freq, rms: r.rms, dead: this.dead };
   }
 
   stop() {
     if (!this.stream) return;
     this.stream.getTracks().forEach((t) => t.stop());
     try { this.src.disconnect(); } catch (e) { /* ignore */ }
+    try { this.sink && this.sink.disconnect(); } catch (e) { /* ignore */ }
     this.stream = null;
     this.an = null;
     this.history = [];

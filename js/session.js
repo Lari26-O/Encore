@@ -227,7 +227,8 @@ export function mountPractice(el, opts) {
     if (r.midi === null) {
       noteEl.textContent = '--';
       dot.style.opacity = 0.2;
-      if (t > 0) msg.textContent = r.rms < 0.01 ? 'Sing louder or move closer to the mic' : 'Listening...';
+      if (r.dead) msg.innerHTML = '<span class="warn">No sound is coming from the mic. Press <b>Stop</b>, then <b>Your Turn</b> again.</span>';
+      else if (t > 0) msg.textContent = r.rms < 0.01 ? 'Sing louder or move closer to the mic' : 'Listening...';
       return;
     }
     noteEl.textContent = midiName(r.midi);

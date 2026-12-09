@@ -797,6 +797,7 @@ async function tuner() {
       }
     } else {
       $('#td').style.opacity = 0.2;
+      if (r.dead) $('#tc').textContent = 'No sound is coming from the mic. Press Stop, then Start again.';
     }
     raf = requestAnimationFrame(loop);
   };
