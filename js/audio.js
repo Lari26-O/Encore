@@ -51,6 +51,8 @@ export function getCtx() {
 // (silent) sound through a normal <audio> element switches iOS into "playback"
 // mode, which un-mutes web audio too. It loops quietly while the app is open.
 let unlockEl = null;
+let micStarting = false;
+function stopUnlockLoop() { try { if (unlockEl && !unlockEl.paused) unlockEl.pause(); } catch (e) { /* ignore */ } }
 function silentWavUrl() {
   const sr = 8000, n = 800; // 0.1 s of silence
   const buf = new ArrayBuffer(44 + n * 2);
@@ -62,8 +64,18 @@ function silentWavUrl() {
   w(36, 'data'); v.setUint32(40, n * 2, true);
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 }
+// Tell Safari (iOS 17+) what kind of audio the app does. 'play-and-record' keeps
+// sound playing in silent mode AND lets the mic work at the same time.
+export function setAudioSession(type) {
+  try { if (navigator.audioSession && navigator.audioSession.type !== type) navigator.audioSession.type = type; } catch (e) { /* ignore */ }
+}
+const micLive = () => !!(mic && mic.stream && mic.stream.getAudioTracks().some((t) => t.readyState === 'live'));
 function unlockIOSAudio() {
   if (!IS_IOS) return;
+  // The silent-loop trick fights with the microphone on iOS (Safari cuts the mic off),
+  // so never use it while the mic is on, and not at all where audioSession exists.
+  if (navigator.audioSession) { if (!micLive() && navigator.audioSession.type === 'auto') setAudioSession('playback'); return; }
+  if (micLive() || micStarting) return;
   try {
     if (!unlockEl) {
       unlockEl = document.createElement('audio');
@@ -178,6 +190,9 @@ export class Mic {
       err.name = 'NoSupport';
       throw err;
     }
+    micStarting = true;
+    stopUnlockLoop();
+    setAudioSession('play-and-record');
     getCtx(); // unlock audio during the tap, before the permission prompt
     const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
     try {
@@ -188,9 +203,12 @@ export class Mic {
         this.plain = true;
         this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       } else throw e;
+    } finally {
+      micStarting = false;
     }
+    this.lastError = '';
     const track = this.stream.getAudioTracks()[0];
-    if (track) track.onended = () => { this.stream = null; };
+    if (track) track.onended = () => { this.ended = (this.ended || 0) + 1; };
     this.recoveries = 0;
     this.silentFrames = 0;
     this.buildGraph();
@@ -237,8 +255,31 @@ export class Mic {
   }
 
   // Returns { midi (smoothed, or null), freq, rms }
+  // Safari can cut the mic off (a call, Siri, another app, the screen locking...).
+  // Quietly turn it back on: once allowed, the mic can be re-opened without a tap.
+  heal() {
+    if (this.healing || !this.stream) return;
+    const now = performance.now();
+    const tracks = this.stream.getAudioTracks();
+    const live = tracks.some((t) => t.readyState === 'live');
+    // A track that stays "muted" (interrupted) for 2+ seconds also gets re-opened.
+    if (live && tracks.some((t) => t.muted)) { this.mutedSince ||= now; } else this.mutedSince = 0;
+    if (live && !(this.mutedSince && now - this.mutedSince > 2000)) return;
+    this.mutedSince = 0;
+    if (now - (this.lastHeal || 0) < 1500) return;
+    this.lastHeal = now;
+    this.healing = true;
+    this.heals = (this.heals || 0) + 1;
+    const old = this.stream;
+    this.stream = null;
+    old.getTracks().forEach((t) => { try { t.stop(); } catch (e) { /* ignore */ } });
+    this.start().catch((e) => { this.lastError = `${e && e.name} ${e && e.message}`; this.stream = old; })
+      .finally(() => { this.healing = false; });
+  }
+
   read() {
     if (!this.an) return { midi: null, rms: 0 };
+    this.heal();
     if (ctx.state !== 'running') ctx.resume().catch(() => {});
     if (this.an.getFloatTimeDomainData) this.an.getFloatTimeDomainData(this.raw);
     else {
@@ -280,6 +321,7 @@ export class Mic {
     this.stream = null;
     this.an = null;
     this.history = [];
+    setAudioSession('auto');
   }
 }
 
@@ -324,6 +366,10 @@ export function audioInfo() {
     trackState: track ? `${track.readyState}${track.muted ? ' (muted)' : ''}` : 'none',
     defaultSettings: !!mic.plain,
     repairs: mic.recoveries || 0,
+    micCutOff: mic.ended || 0,
+    micRestarts: mic.heals || 0,
+    audioSession: navigator.audioSession ? navigator.audioSession.type : 'n/a',
+    lastError: mic.lastError || 'none',
   };
 }
 
