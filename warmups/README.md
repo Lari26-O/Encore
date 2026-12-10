@@ -5,7 +5,7 @@ Warm-ups you and your friends record show up for everyone under **Warm-ups → T
 ## Add a warm-up
 
 1. Open Encore and go to **Warm-ups → Record a warm-up**. Sing it clearly, one note at a time, in a quiet room.
-2. Save it, then click **⬇ Download** to get the audio file (`.webm`, `.m4a`, ...).
+2. Save it, then click **Download** to get the audio file (a `.wav` file).
    You can also use any `.mp3` / `.m4a` / `.wav` recorded on your phone.
 3. On GitHub, open the `warmups/` folder, click **Add file → Upload files**, and upload the audio file.
 4. Edit `manifest.json` and add an entry for it:

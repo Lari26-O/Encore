@@ -53,7 +53,7 @@ async function route() {
   cleanup.forEach((f) => f());
   cleanup = [];
   stopAll();
-  mic.stop();
+  mic.pause();
   settings = loadSettings(); // pick up changes saved by other pages (e.g. Range Finder)
   const path = location.hash.replace(/^#\/?/, '');
   // First visit: start with the welcome / find-your-range flow.
@@ -193,7 +193,7 @@ function openRecorder(panel, onSave) {
       clearInterval(timer);
       blob = await rec.stop();
       rec = null;
-      mic.stop();
+      mic.pause();
       q('#rgo').innerHTML = `${icon('record')} Record again`;
       q('#rprev').src = URL.createObjectURL(blob);
       q('#rprev').hidden = false;
@@ -206,7 +206,7 @@ function openRecorder(panel, onSave) {
     try { await onSave(q('#rt').value.trim() || 'My warm-up', blob); panel.innerHTML = ''; }
     catch (e) { alert('Could not analyze that recording.'); q('#rsave').disabled = false; q('#rsave').textContent = 'Save'; }
   };
-  q('#rcancel').onclick = () => { clearInterval(timer); if (rec) rec.stop(); mic.stop(); panel.innerHTML = ''; };
+  q('#rcancel').onclick = () => { clearInterval(timer); if (rec) rec.stop(); mic.pause(); panel.innerHTML = ''; };
   cleanup.push(() => clearInterval(timer));
 }
 
@@ -216,7 +216,7 @@ function download(blob, name) {
   a.download = name;
   a.click();
 }
-const extFor = (t) => (t.includes('mp4') ? 'm4a' : t.includes('ogg') ? 'ogg' : t.includes('mpeg') ? 'mp3' : 'webm');
+const extFor = (t) => (t.includes('wav') ? 'wav' : t.includes('mp4') ? 'm4a' : t.includes('ogg') ? 'ogg' : t.includes('mpeg') ? 'mp3' : 'webm');
 
 function warmupPractice(id) {
   const w = WARMUPS.find((x) => x.id === id);
@@ -588,7 +588,7 @@ function welcome() {
 
   function intro() {
     stopLoop();
-    mic.stop();
+    mic.pause();
     wz.innerHTML = `
       <div class="welcome-card">
         <div class="welcome-mark">${icon('mic')}</div>
@@ -610,7 +610,7 @@ function welcome() {
 
   function pickPart() {
     stopLoop();
-    mic.stop();
+    mic.pause();
     wz.innerHTML = `
       <div class="welcome-card">
         <p class="eyebrow">Choose your voice part</p>
@@ -713,7 +713,7 @@ function welcome() {
 
   function results() {
     stopLoop();
-    mic.stop();
+    mic.pause();
     const { low, high } = st;
     const semis = high - low;
     const part = suggestVoice(low, high);
@@ -808,7 +808,7 @@ async function tuner() {
     raf = requestAnimationFrame(loop);
   };
   $('#go').onclick = async () => {
-    if (running) { running = false; cancelAnimationFrame(raf); mic.stop(); $('#go').innerHTML = `${icon('mic')} Start`; return; }
+    if (running) { running = false; cancelAnimationFrame(raf); mic.pause(); $('#go').innerHTML = `${icon('mic')} Start`; return; }
     try { await startMic(); } catch (e) { $('#tc').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`; return; }
     running = true;
     $('#go').innerHTML = `${icon('stop')} Stop`;
@@ -880,7 +880,7 @@ function micCheck() {
     raf = requestAnimationFrame(loop);
   };
   $('#go').onclick = async () => {
-    if (running) { running = false; cancelAnimationFrame(raf); mic.stop(); $('#go').innerHTML = `${icon('mic')} Start`; show(); return; }
+    if (running) { running = false; cancelAnimationFrame(raf); mic.pause(); $('#go').innerHTML = `${icon('mic')} Start`; show(); return; }
     try { await startMic(); } catch (e) {
       $('#ms').innerHTML = `<span class="warn">${micErrorMessage(e)}</span>`;
       $('#diag').textContent = `error: ${e && e.name} ${e && e.message}\n` + Object.entries(audioInfo()).map(([k, v]) => `${k}: ${v}`).join('\n');

@@ -47,19 +47,43 @@ export function getCtx() {
   return ctx;
 }
 
-// iOS only lets audio start from a tap, so resume on every touch/click.
+// On iPhone/iPad, web audio is muted when the device is in silent mode. Playing a
+// (silent) sound through a normal <audio> element switches iOS into "playback"
+// mode, which un-mutes web audio too. It loops quietly while the app is open.
+let unlockEl = null;
+function silentWavUrl() {
+  const sr = 8000, n = 800; // 0.1 s of silence
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const w = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+function unlockIOSAudio() {
+  if (!IS_IOS) return;
+  try {
+    if (!unlockEl) {
+      unlockEl = document.createElement('audio');
+      unlockEl.setAttribute('playsinline', '');
+      unlockEl.setAttribute('x-webkit-airplay', 'deny');
+      unlockEl.loop = true;
+      unlockEl.preload = 'auto';
+      unlockEl.src = silentWavUrl();
+    }
+    if (unlockEl.paused) { const p = unlockEl.play(); if (p && p.catch) p.catch(() => {}); }
+  } catch (e) { /* ignore */ }
+}
+
+// iOS only lets audio start from a tap, so unlock/resume on every touch/click.
 ['pointerdown', 'touchend', 'click', 'keydown'].forEach((ev) => document.addEventListener(ev, () => {
-  if (ctx && ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(() => {});
+  unlockIOSAudio();
+  if (!ctx) ctx = makeCtx(); // create the audio engine during a tap, never later
+  if (ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(() => {});
 }, { passive: true, capture: true }));
 
-// Replace the audio context (used to recover a silent mic on Safari).
-function resetCtx(sampleRate) {
-  const old = ctx;
-  ctx = makeCtx(sampleRate ? { sampleRate } : undefined);
-  bus = null;
-  if (old) old.close().catch(() => {});
-  return ctx;
-}
 
 let guideVolume = 0.8;
 export function setGuideVolume(v) { guideVolume = v; if (bus) bus.gain.value = v; }
@@ -140,10 +164,9 @@ export class Mic {
 
   async start() {
     if (this.needReset) {
-      const rate = typeof this.needReset === 'number' ? this.needReset : undefined;
-      this.stop();
-      resetCtx(rate);
+      // The mic stayed silent: get a fresh mic stream with the browser's default settings.
       this.needReset = null;
+      this.stop();
     }
     if (this.stream && this.stream.getAudioTracks().some((t) => t.readyState === 'live')) {
       await this.resume();
@@ -166,11 +189,7 @@ export class Mic {
         this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       } else throw e;
     }
-    // Safari can hand a silent stream to an audio context that was created before
-    // the mic turned on (the hardware switches sample rate). Rebuild it to match.
     const track = this.stream.getAudioTracks()[0];
-    const rate = track && track.getSettings ? track.getSettings().sampleRate : undefined;
-    if (rate && ctx && rate !== ctx.sampleRate) resetCtx(rate);
     if (track) track.onended = () => { this.stream = null; };
     this.recoveries = 0;
     this.silentFrames = 0;
@@ -209,8 +228,8 @@ export class Mic {
     this.silentFrames = 0;
     if (this.recoveries > 3) return;
     if (this.recoveries >= 2) {
-      // Rebuilding the context mid-take would break timing, so do it on the next start.
-      this.needReset = this.stream.getAudioTracks()[0]?.getSettings?.().sampleRate || true;
+      // Re-opening the mic mid-take would break timing, so do it on the next start.
+      this.needReset = true;
       this.plain = true; // next time, let the browser pick its own mic settings
     }
     this.buildGraph();
@@ -246,6 +265,13 @@ export class Mic {
     return { midi: smooth, rawMidi: midi, freq: r.freq, rms: r.rms, dead: this.dead };
   }
 
+  // Keep the mic open between screens: on iPhone/iPad, stopping and re-opening the
+  // mic often results in a silent stream. Only the detector state is reset.
+  pause() {
+    this.history = [];
+    this.silentFrames = 0;
+  }
+
   stop() {
     if (!this.stream) return;
     this.stream.getTracks().forEach((t) => t.stop());
@@ -258,6 +284,8 @@ export class Mic {
 }
 
 export const mic = new Mic();
+// Release the microphone when the page is closed or the app is left.
+window.addEventListener('pagehide', () => mic.stop());
 
 export const audioRunning = () => !!ctx && ctx.state === 'running';
 
@@ -482,20 +510,60 @@ export function pickMime() {
   return '';
 }
 
+// Records the mic straight into a WAV file. This doesn't depend on the browser's
+// MediaRecorder (missing or limited in some Safari versions), and WAV files play
+// and decode everywhere.
 export class Recorder {
   async start() {
     await startMic();
+    const c = getCtx();
+    this.rate = c.sampleRate;
     this.chunks = [];
-    const mime = pickMime();
-    this.rec = new MediaRecorder(mic.stream, mime ? { mimeType: mime } : undefined);
-    this.rec.ondataavailable = (e) => { if (e.data.size) this.chunks.push(e.data); };
-    this.rec.start(250);
+    this.node = c.createScriptProcessor(4096, 1, 1);
+    this.node.onaudioprocess = (e) => { this.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    this.mute = c.createGain();
+    this.mute.gain.value = 0;
+    mic.src.connect(this.node);
+    this.node.connect(this.mute).connect(c.destination);
   }
+
   stop() {
-    return new Promise((res) => {
-      if (!this.rec || this.rec.state === 'inactive') return res(null);
-      this.rec.onstop = () => res(new Blob(this.chunks, { type: this.rec.mimeType || 'audio/webm' }));
-      this.rec.stop();
-    });
+    if (!this.node) return Promise.resolve(null);
+    try { mic.src.disconnect(this.node); } catch (e) { /* ignore */ }
+    try { this.node.disconnect(); this.mute.disconnect(); } catch (e) { /* ignore */ }
+    this.node.onaudioprocess = null;
+    this.node = null;
+    const total = this.chunks.reduce((a, c) => a + c.length, 0);
+    const data = new Float32Array(total);
+    let o = 0;
+    for (const c of this.chunks) { data.set(c, o); o += c.length; }
+    this.chunks = [];
+    return Promise.resolve(encodeWav(data, this.rate));
   }
+}
+
+// Mono 16-bit WAV, downsampled by 2 when the rate is high (keeps files small).
+export function encodeWav(samples, rate) {
+  let s = samples, sr = rate;
+  if (rate >= 44100) {
+    s = new Float32Array(Math.floor(samples.length / 2));
+    for (let i = 0; i < s.length; i++) s[i] = (samples[2 * i] + samples[2 * i + 1]) * 0.5;
+    sr = Math.round(rate / 2);
+  }
+  // normalize quiet recordings so they're easy to hear and analyze
+  let peak = 0;
+  for (let i = 0; i < s.length; i++) peak = Math.max(peak, Math.abs(s[i]));
+  const gain = peak > 0 && peak < 0.5 ? 0.9 / peak : 1;
+  const buf = new ArrayBuffer(44 + s.length * 2);
+  const v = new DataView(buf);
+  const w = (off, str) => { for (let i = 0; i < str.length; i++) v.setUint8(off + i, str.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + s.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, s.length * 2, true);
+  for (let i = 0; i < s.length; i++) {
+    const x = Math.max(-1, Math.min(1, s[i] * gain));
+    v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+  }
+  return new Blob([buf], { type: 'audio/wav' });
 }

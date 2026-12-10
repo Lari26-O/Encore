@@ -55,14 +55,32 @@ function tx(store, mode, fn) {
     const t = d.transaction(store, mode);
     const req = fn(t.objectStore(store));
     t.oncomplete = () => res(req && req.result);
-    t.onerror = () => rej(t.error);
+    t.onerror = () => rej(t.error || new Error('Storage error'));
+    t.onabort = () => rej(t.error || new Error('Storage was blocked (private browsing?)'));
   }));
 }
 
+// Safari/WebKit can refuse to store Blob/File objects in IndexedDB, so audio is
+// saved as raw bytes (ArrayBuffer) and turned back into a Blob when read.
+async function pack(obj) {
+  const out = { ...obj };
+  for (const [k, v] of Object.entries(out)) {
+    if (v instanceof Blob) out[k] = { __blob: await v.arrayBuffer(), type: v.type || 'audio/webm' };
+  }
+  return out;
+}
+function unpack(obj) {
+  if (!obj) return obj;
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === 'object' && v.__blob instanceof ArrayBuffer) obj[k] = new Blob([v.__blob], { type: v.type });
+  }
+  return obj;
+}
+
 export const idb = {
-  put: (store, obj) => tx(store, 'readwrite', (s) => s.put(obj)),
-  get: (store, id) => tx(store, 'readonly', (s) => s.get(id)),
-  all: (store) => tx(store, 'readonly', (s) => s.getAll()),
+  put: async (store, obj) => { const packed = await pack(obj); return tx(store, 'readwrite', (s) => s.put(packed)); },
+  get: async (store, id) => unpack(await tx(store, 'readonly', (s) => s.get(id))),
+  all: async (store) => ((await tx(store, 'readonly', (s) => s.getAll())) || []).map(unpack),
   del: (store, id) => tx(store, 'readwrite', (s) => s.delete(id)),
 };
 
